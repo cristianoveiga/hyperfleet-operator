@@ -18,17 +18,9 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"sync"
-	"time"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -40,7 +32,6 @@ import (
 
 	hyperfleetv1alpha1 "github.com/typeid/hyperfleet-operator/api/v1alpha1"
 	"github.com/typeid/hyperfleet-operator/internal/dynamo"
-	"github.com/typeid/hyperfleet-operator/internal/render"
 )
 
 const (
@@ -72,298 +63,20 @@ func (r *NodePoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	// Handle deletion — remove finalizer so NodePools don't block cluster cleanup.
 	if !nodePool.DeletionTimestamp.IsZero() {
-		return r.reconcileDelete(ctx, &nodePool)
-	}
-
-	if !controllerutil.ContainsFinalizer(&nodePool, nodePoolFinalizer) {
-		controllerutil.AddFinalizer(&nodePool, nodePoolFinalizer)
-		if err := r.Update(ctx, &nodePool); err != nil {
-			return ctrl.Result{}, fmt.Errorf("add finalizer: %w", err)
+		if !controllerutil.ContainsFinalizer(&nodePool, nodePoolFinalizer) {
+			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{Requeue: true}, nil
-	}
-
-	// Look up parent Cluster.
-	var cluster hyperfleetv1alpha1.Cluster
-	if err := r.Get(ctx, types.NamespacedName{Namespace: nodePool.Namespace, Name: nodePool.Spec.ClusterRef}, &cluster); err != nil {
-		log.Info("Waiting for parent Cluster", "clusterRef", nodePool.Spec.ClusterRef)
-		r.setPhase(ctx, &nodePool, hyperfleetv1alpha1.NodePoolPhaseWaitingForCluster)
-		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-	}
-
-	// Cluster must have a Placement before we can target an MC.
-	if cluster.Status.PlacementRef == nil {
-		log.Info("Cluster has no Placement yet", "cluster", cluster.Name)
-		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-	}
-
-	mc := cluster.Status.PlacementRef.ManagementCluster
-	specsPrefix := dynamo.SpecsPrefix(mc)
-	statusPrefix := dynamo.StatusPrefix(mc)
-
-	// Generate NodePool resource and create ApplyDesire.
-	m := render.NodePoolResource(&nodePool, &cluster)
-	ns := m.Namespace
-
-	docID := dynamo.NewDocumentID(taskKey, m.Group, m.Version, m.Resource, ns, m.Name)
-	readDocID := dynamo.NewDocumentID(taskKey+"-read", m.Group, m.Version, m.Resource, ns, m.Name)
-
-	// Upsert ApplyDesire — no-op when content matches, no generation gate needed.
-	content, err := json.Marshal(m.Object)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("marshal nodepool resource: %w", err)
-	}
-
-	desire := &dynamo.ApplyDesire{
-		DynamoDBMetadata: dynamo.DynamoDBMetadata{DocumentID: docID},
-		Spec: dynamo.ApplyDesireSpec{
-			ManagementCluster: mc,
-			ClusterID:         cluster.Name,
-			TargetItem: dynamo.ResourceReference{
-				Group:     m.Group,
-				Version:   m.Version,
-				Resource:  m.Resource,
-				Namespace: ns,
-				Name:      m.Name,
-			},
-			KubeContent: content,
-		},
-	}
-	readDesire := &dynamo.ReadDesire{
-		DynamoDBMetadata: dynamo.DynamoDBMetadata{DocumentID: readDocID},
-		Spec: dynamo.ReadDesireSpec{
-			ManagementCluster: mc,
-			ClusterID:         cluster.Name,
-			TargetItem: dynamo.ResourceReference{
-				Group:     m.Group,
-				Version:   m.Version,
-				Resource:  m.Resource,
-				Namespace: ns,
-				Name:      m.Name,
-			},
-		},
-	}
-
-	var upsertResult dynamo.UpsertResult
-	var applyErr, readUpsertErr error
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		upsertResult, applyErr = r.Dynamo.UpsertApplyDesire(ctx, specsPrefix, desire)
-	}()
-	go func() {
-		defer wg.Done()
-		_, readUpsertErr = r.Dynamo.UpsertReadDesire(ctx, specsPrefix, readDesire)
-	}()
-	wg.Wait()
-	if applyErr != nil {
-		return ctrl.Result{}, fmt.Errorf("upsert apply desire: %w", applyErr)
-	}
-	if readUpsertErr != nil {
-		return ctrl.Result{}, fmt.Errorf("upsert read desire: %w", readUpsertErr)
-	}
-	applyEntry := DesireStatusEntry{DocID: docID, Resource: m.Resource, Name: m.Name, DesireUpdateTime: upsertResult.UpdateTime}
-
-	if r.EventRouter != nil {
-		r.EventRouter.Register(docID, EventTarget{Channel: r.StatusEvents, Key: req.NamespacedName})
-		r.EventRouter.Register(readDocID, EventTarget{Channel: r.StatusEvents, Key: req.NamespacedName})
-	}
-
-	// Read status feedback from DynamoDB.
-	r.updateStatusFromDynamo(ctx, &nodePool, statusPrefix, applyEntry, readDocID)
-
-	// Re-read to see phase set by updateStatusFromDynamo.
-	if err := r.Get(ctx, client.ObjectKeyFromObject(&nodePool), &nodePool); err != nil {
-		return ctrl.Result{}, fmt.Errorf("re-read nodepool after status update: %w", client.IgnoreNotFound(err))
-	}
-	if nodePool.Status.Phase == "" || nodePool.Status.Phase == hyperfleetv1alpha1.NodePoolPhaseWaitingForCluster {
-		r.setPhase(ctx, &nodePool, hyperfleetv1alpha1.NodePoolPhaseProvisioning)
-	}
-
-	return ctrl.Result{RequeueAfter: statusRefreshDelay}, nil
-}
-
-func (r *NodePoolReconciler) reconcileDelete(ctx context.Context, nodePool *hyperfleetv1alpha1.NodePool) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
-	if !controllerutil.ContainsFinalizer(nodePool, nodePoolFinalizer) {
+		controllerutil.RemoveFinalizer(&nodePool, nodePoolFinalizer)
+		if err := r.Update(ctx, &nodePool); err != nil {
+			return ctrl.Result{}, fmt.Errorf("remove nodepool finalizer: %w", err)
+		}
 		return ctrl.Result{}, nil
 	}
 
-	log.Info("NodePool deleting", "nodePool", nodePool.Name)
-	r.setPhase(ctx, nodePool, hyperfleetv1alpha1.NodePoolPhaseDeleting)
-
-	// Look up parent Cluster for MC target.
-	var cluster hyperfleetv1alpha1.Cluster
-	if err := r.Get(ctx, types.NamespacedName{Namespace: nodePool.Namespace, Name: nodePool.Spec.ClusterRef}, &cluster); err == nil && cluster.Status.PlacementRef != nil {
-		mc := cluster.Status.PlacementRef.ManagementCluster
-		specsPrefix := dynamo.SpecsPrefix(mc)
-		statusPrefix := dynamo.StatusPrefix(mc)
-
-		m := render.NodePoolResource(nodePool, &cluster)
-		ns := m.Namespace
-
-		// Remove ApplyDesire spec before creating the DeleteDesire to prevent
-		// kube-applier from racing and re-applying the resource being deleted.
-		applyDocID := dynamo.NewDocumentID(taskKey, m.Group, m.Version, m.Resource, ns, m.Name)
-		if err := r.Dynamo.DeleteDesireSpec(ctx, specsPrefix, "-applydesires", applyDocID); err != nil {
-			log.Error(err, "failed to clean up ApplyDesire spec", "nodepool", m.Name)
-		}
-
-		docID := dynamo.NewDocumentID(taskKey+"-delete", m.Group, m.Version, m.Resource, ns, m.Name)
-
-		deleteDesire := &dynamo.DeleteDesire{
-			DynamoDBMetadata: dynamo.DynamoDBMetadata{DocumentID: docID},
-			Spec: dynamo.DeleteDesireSpec{
-				ManagementCluster: mc,
-				ClusterID:         cluster.Name,
-				TargetItem: dynamo.ResourceReference{
-					Group:     m.Group,
-					Version:   m.Version,
-					Resource:  m.Resource,
-					Namespace: ns,
-					Name:      m.Name,
-				},
-			},
-		}
-		if _, err := r.Dynamo.UpsertDeleteDesire(ctx, specsPrefix, deleteDesire); err != nil {
-			return ctrl.Result{}, fmt.Errorf("upsert delete desire: %w", err)
-		}
-
-		deleteEntry := DesireStatusEntry{DocID: docID, Resource: m.Resource, Name: m.Name}
-		deleteSynced := CheckDeleteDesireStatuses(ctx, r.Dynamo, statusPrefix, []DesireStatusEntry{deleteEntry}, nodePool.Generation)
-		r.setSyncedCondition(ctx, nodePool, deleteSynced)
-
-		if deleteSynced.Status != metav1.ConditionTrue {
-			log.Info("Waiting for DeleteDesire confirmation", "nodePool", nodePool.Name)
-			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-		}
-
-		// Clean up the NodePool ReadDesire spec from DynamoDB.
-		readDocID := dynamo.NewDocumentID(taskKey+"-read", m.Group, m.Version, m.Resource, ns, m.Name)
-		if err := r.Dynamo.DeleteDesireSpec(ctx, specsPrefix, "-readdesires", readDocID); err != nil {
-			log.Error(err, "failed to clean up ReadDesire spec", "nodepool", m.Name)
-		}
-	}
-
-	// Remove finalizer with RetryOnConflict to handle stale resourceVersion.
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var latest hyperfleetv1alpha1.NodePool
-		if err := r.Get(ctx, client.ObjectKeyFromObject(nodePool), &latest); err != nil {
-			return err
-		}
-		if !controllerutil.ContainsFinalizer(&latest, nodePoolFinalizer) {
-			return nil
-		}
-		controllerutil.RemoveFinalizer(&latest, nodePoolFinalizer)
-		return r.Update(ctx, &latest)
-	}); err != nil {
-		return ctrl.Result{}, fmt.Errorf("remove finalizer: %w", err)
-	}
-
+	log.Info("NodePool controller is a no-op in the GCP POC", "nodePool", nodePool.Name)
 	return ctrl.Result{}, nil
-}
-
-func (r *NodePoolReconciler) updateStatusFromDynamo(ctx context.Context, nodePool *hyperfleetv1alpha1.NodePool, statusPrefix string, applyEntry DesireStatusEntry, readDocID string) {
-	log := logf.FromContext(ctx)
-
-	var syncedCond metav1.Condition
-	var readStatus *dynamo.ReadDesireStatus
-	var readErr error
-	var wg sync.WaitGroup
-
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		syncedCond = CheckApplyDesireStatuses(ctx, r.Dynamo, statusPrefix, []DesireStatusEntry{applyEntry}, nodePool.Generation)
-	}()
-	go func() {
-		defer wg.Done()
-		readStatus, readErr = r.Dynamo.GetReadDesireStatus(ctx, statusPrefix, readDocID)
-	}()
-	wg.Wait()
-
-	if readErr != nil {
-		log.V(1).Info("ReadDesire status not yet available", "error", readErr)
-	}
-
-	var npConditions []metav1.Condition
-	if readStatus != nil && readStatus.KubeContent != nil {
-		var np struct {
-			Status struct {
-				Conditions []metav1.Condition `json:"conditions"`
-			} `json:"status"`
-		}
-		if err := json.Unmarshal(readStatus.KubeContent, &np); err != nil {
-			log.Error(err, "Failed to unmarshal NodePool status")
-		} else {
-			npConditions = np.Status.Conditions
-		}
-	}
-
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var latest hyperfleetv1alpha1.NodePool
-		if err := r.Get(ctx, client.ObjectKeyFromObject(nodePool), &latest); err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
-			return err
-		}
-		meta.SetStatusCondition(&latest.Status.Conditions, syncedCond)
-		for _, cond := range npConditions {
-			if cond.Type == "Ready" {
-				meta.SetStatusCondition(&latest.Status.Conditions, cond)
-			}
-		}
-		if meta.IsStatusConditionTrue(latest.Status.Conditions, "Ready") {
-			latest.Status.Phase = hyperfleetv1alpha1.NodePoolPhaseReady
-		}
-		latest.Status.ObservedGeneration = latest.Generation
-		return r.Status().Update(ctx, &latest)
-	}); err != nil {
-		log.Error(err, "Failed to update nodepool status from DynamoDB feedback")
-	}
-}
-
-func (r *NodePoolReconciler) setPhase(ctx context.Context, nodePool *hyperfleetv1alpha1.NodePool, phase hyperfleetv1alpha1.NodePoolPhase) {
-	if nodePool.Status.Phase == phase {
-		return
-	}
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var latest hyperfleetv1alpha1.NodePool
-		if err := r.Get(ctx, client.ObjectKeyFromObject(nodePool), &latest); err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
-			return err
-		}
-		if latest.Status.Phase == phase {
-			return nil
-		}
-		latest.Status.Phase = phase
-		latest.Status.ObservedGeneration = latest.Generation
-		return r.Status().Update(ctx, &latest)
-	}); err != nil {
-		logf.FromContext(ctx).Error(err, "Failed to update nodepool phase", "phase", phase)
-	}
-}
-
-func (r *NodePoolReconciler) setSyncedCondition(ctx context.Context, nodePool *hyperfleetv1alpha1.NodePool, cond metav1.Condition) {
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var latest hyperfleetv1alpha1.NodePool
-		if err := r.Get(ctx, client.ObjectKeyFromObject(nodePool), &latest); err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
-			return err
-		}
-		meta.SetStatusCondition(&latest.Status.Conditions, cond)
-		return r.Status().Update(ctx, &latest)
-	}); err != nil {
-		logf.FromContext(ctx).Error(err, "Failed to update Synced condition")
-	}
 }
 
 func (r *NodePoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
