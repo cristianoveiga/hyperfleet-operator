@@ -69,7 +69,7 @@ var _ = Describe("Cluster Controller", func() {
 				Client:         k8sClient,
 				Scheme:         k8sClient.Scheme(),
 				Dynamo:         &fakeDynamo{},
-				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", AWSRegion: "us-east-1"},
+				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", GCPRegion: "us-central1"},
 			}
 
 			result, err := reconciler.Reconcile(ctx, reconcile.Request{
@@ -91,7 +91,7 @@ var _ = Describe("Cluster Controller", func() {
 				Client:         k8sClient,
 				Scheme:         k8sClient.Scheme(),
 				Dynamo:         &fakeDynamo{},
-				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", AWSRegion: "us-east-1"},
+				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", GCPRegion: "us-central1"},
 			}
 
 			// First reconcile adds finalizer.
@@ -134,7 +134,7 @@ var _ = Describe("Cluster Controller", func() {
 				Client:         k8sClient,
 				Scheme:         k8sClient.Scheme(),
 				Dynamo:         fd,
-				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", AWSRegion: "us-east-1"},
+				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", GCPRegion: "us-central1"},
 			}
 
 			// First reconcile: adds finalizer.
@@ -147,8 +147,8 @@ var _ = Describe("Cluster Controller", func() {
 			})
 			Expect(err).NotTo(HaveOccurred())
 
-			// 7 cluster manifests → 7 ApplyDesires + 1 ReadDesire.
-			Expect(fd.applyCount).To(Equal(7))
+			// 6 cluster manifests → 6 ApplyDesires + 1 ReadDesire.
+			Expect(fd.applyCount).To(Equal(6))
 			Expect(fd.readCount).To(Equal(1))
 		})
 
@@ -174,7 +174,7 @@ var _ = Describe("Cluster Controller", func() {
 				Client:         k8sClient,
 				Scheme:         k8sClient.Scheme(),
 				Dynamo:         fd,
-				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", AWSRegion: "us-east-1"},
+				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", GCPRegion: "us-central1"},
 			}
 
 			// First reconcile: adds finalizer.
@@ -253,7 +253,7 @@ var _ = Describe("Cluster Controller", func() {
 			// and the ReadDesire spec was cleaned up after confirmation.
 			// 7 ApplyDesire cleanups per reconcile pass (3 passes: initial, waiting, final), 1 ReadDesire cleanup.
 			applyCleanups, readCleanups := fd.countSpecCleanups()
-			Expect(applyCleanups).To(Equal(21), "should clean up 7 ApplyDesire specs on each of 3 reconcile passes")
+			Expect(applyCleanups).To(Equal(18), "should clean up 6 ApplyDesire specs on each of 3 reconcile passes")
 			Expect(readCleanups).To(Equal(1), "should clean up ReadDesire spec")
 		})
 
@@ -303,7 +303,7 @@ var _ = Describe("Cluster Controller", func() {
 				Client:         k8sClient,
 				Scheme:         k8sClient.Scheme(),
 				Dynamo:         fd,
-				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", AWSRegion: "us-east-1"},
+				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", GCPRegion: "us-central1"},
 			}
 
 			// First reconcile: adds finalizer.
@@ -378,7 +378,7 @@ var _ = Describe("Cluster Controller", func() {
 				Client:         k8sClient,
 				Scheme:         k8sClient.Scheme(),
 				Dynamo:         fd,
-				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", AWSRegion: "us-east-1"},
+				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", GCPRegion: "us-central1"},
 			}
 
 			// Finalizer + desires + third reconcile (same as Ready test).
@@ -404,7 +404,7 @@ var _ = Describe("Cluster Controller", func() {
 				Client:         k8sClient,
 				Scheme:         k8sClient.Scheme(),
 				Dynamo:         &fakeDynamo{},
-				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", AWSRegion: "us-east-1"},
+				RegionalConfig: render.RegionalConfig{BaseDomain: "example.com", GCPRegion: "us-central1"},
 			}
 
 			_, err := reconciler.Reconcile(ctx, reconcile.Request{
@@ -422,31 +422,29 @@ func newTestCluster(name string) *hyperfleetv1alpha1.Cluster {
 			Namespace: "123456789012",
 		},
 		Spec: hyperfleetv1alpha1.ClusterSpec{
-			Name:                      "my-cluster",
-			AccountID:                 "123456789012",
-			Region:                    "us-east-1",
-			VpcID:                     "vpc-abc123",
-			PrivateSubnetIDs:          []string{"subnet-1", "subnet-2"},
-			WorkerInstanceProfileName: "worker-profile",
-			WorkerSecurityGroupID:     "sg-abc123",
-			OIDCIssuerURL:             "https://oidc.example.com/cluster-01",
-			Release:                   hypershiftv1beta1.Release{Image: "quay.io/openshift-release-dev/ocp-release:4.17.0-ec.2-x86_64"},
+			Name:         "my-cluster",
+			GCPProjectID: "my-gcp-project",
+			Region:       "us-central1",
+			Network:      "my-vpc",
+			PSCSubnet:    "psc-subnet",
+			IssuerURL:    "https://storage.googleapis.com/my-oidc-bucket/my-cluster",
+			Release:      hypershiftv1beta1.Release{Image: "quay.io/openshift-release-dev/ocp-release:4.17.0-ec.2-x86_64"},
 			Networking: hyperfleetv1alpha1.NetworkingSpec{
 				ClusterNetwork: []hyperfleetv1alpha1.NetworkEntry{{CIDR: "10.128.0.0/14"}},
 				ServiceNetwork: []hyperfleetv1alpha1.NetworkEntry{{CIDR: "172.30.0.0/16"}},
 				MachineNetwork: []hyperfleetv1alpha1.NetworkEntry{{CIDR: "10.0.0.0/16"}},
 			},
-			Platform: hyperfleetv1alpha1.PlatformSpec{
-				AWS: hyperfleetv1alpha1.AWSPlatformSpec{
-					Roles: hypershiftv1beta1.AWSRolesRef{
-						ControlPlaneOperatorARN: "arn:aws:iam::123456789012:role/cpo",
-						IngressARN:              "arn:aws:iam::123456789012:role/ingress",
-						ImageRegistryARN:        "arn:aws:iam::123456789012:role/registry",
-						KubeCloudControllerARN:  "arn:aws:iam::123456789012:role/kccm",
-						NodePoolManagementARN:   "arn:aws:iam::123456789012:role/npm",
-						NetworkARN:              "arn:aws:iam::123456789012:role/network",
-						StorageARN:              "arn:aws:iam::123456789012:role/storage",
-					},
+			WIF: hyperfleetv1alpha1.WIFSpec{
+				ProjectNumber: "123456789012",
+				PoolID:        "my-pool",
+				ProviderID:    "my-provider",
+				ServiceAccounts: hyperfleetv1alpha1.WIFServiceAccountsSpec{
+					ControlPlaneEmail:    "cpo@my-gcp-project.iam.gserviceaccount.com",
+					NodePoolEmail:        "npm@my-gcp-project.iam.gserviceaccount.com",
+					CloudControllerEmail: "kccm@my-gcp-project.iam.gserviceaccount.com",
+					StorageEmail:         "storage@my-gcp-project.iam.gserviceaccount.com",
+					ImageRegistryEmail:   "registry@my-gcp-project.iam.gserviceaccount.com",
+					NetworkEmail:         "network@my-gcp-project.iam.gserviceaccount.com",
 				},
 			},
 		},
