@@ -1,11 +1,12 @@
 replicaCount: 1
 
 image:
-  repository: quay.io/cbusse_openshift/hyperfleet-operator
+  repository: quay.io/openshift-online/hyperfleet-operator-gcp
   tag: ""
   pullPolicy: IfNotPresent
 
-awsRegion: ""
+gcpProjectId: ""
+gcpRegion: ""
 fleetDBClusterName: ""
 baseDomain: ""
 
@@ -16,6 +17,8 @@ serviceAccount:
   create: true
   name: hyperfleet-operator
   annotations: {}
+    # GKE Workload Identity binding (set in deployment):
+    # iam.gke.io/gcp-service-account: hyperfleet-operator@<project>.iam.gserviceaccount.com
 
 resources:
   limits:

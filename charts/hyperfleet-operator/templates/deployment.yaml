@@ -31,12 +31,11 @@ spec:
               drop:
                 - "ALL"
           args:
-            - --aws-region={{ required "awsRegion is required" .Values.awsRegion }}
-            - --fleet-db-cluster-name={{ required "fleetDBClusterName is required" .Values.fleetDBClusterName }}
-            - --base-domain={{ required "baseDomain is required" .Values.baseDomain }}
-            {{- if .Values.leaderElection.enabled }}
-            - --leader-elect=true
-            {{- end }}
+            - --gcp-project-id={{ .Values.gcpProjectId }}
+            - --gcp-region={{ .Values.gcpRegion }}
+            - --fleet-db-cluster-name={{ .Values.fleetDBClusterName }}
+            - --base-domain={{ .Values.baseDomain }}
+            - --leader-elect={{ .Values.leaderElection.enabled }}
             - --health-probe-bind-address=:8081
           ports:
             - name: health
