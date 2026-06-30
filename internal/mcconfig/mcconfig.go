@@ -23,7 +23,10 @@ const (
 type ManagementCluster struct {
 	ID        string `yaml:"id"`
 	Region    string `yaml:"region"`
-	AccountID string `yaml:"accountId"`
+	AccountID string `yaml:"accountId,omitempty"`
+	// ProjectID is the GCP project ID that hosts this MC's Firestore databases
+	// (mc-{ID}-specs and mc-{ID}-status).
+	ProjectID string `yaml:"projectId,omitempty"`
 }
 
 type Loader struct {
