@@ -5,7 +5,6 @@ import (
 
 	hypershiftv1beta1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
 	hyperfleetv1alpha1 "github.com/typeid/hyperfleet-operator/api/v1alpha1"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -13,30 +12,30 @@ func testCluster() *hyperfleetv1alpha1.Cluster {
 	return &hyperfleetv1alpha1.Cluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "abc12345"},
 		Spec: hyperfleetv1alpha1.ClusterSpec{
-			Name:             "my-cluster",
-			AccountID:        "123456789012",
-			Region:           "us-east-1",
-			VpcID:            "vpc-abc",
-			PrivateSubnetIDs: []string{"subnet-1"},
-			OIDCIssuerURL:    "https://oidc.example.com/abc12345",
-			Release:          hypershiftv1beta1.Release{Image: "quay.io/ocp:4.17"},
-			CreatorARN:       "arn:aws:iam::123456789012:user/admin",
+			Name:           "my-cluster",
+			GCPProjectID:   "my-gcp-project",
+			Region:         "us-central1",
+			Network:        "projects/my-gcp-project/global/networks/my-vpc",
+			PSCSubnet:      "projects/my-gcp-project/regions/us-central1/subnetworks/psc-subnet",
+			EndpointAccess: "PublicAndPrivate",
+			IssuerURL:      "https://storage.googleapis.com/my-bucket/abc12345",
+			Release:        hypershiftv1beta1.Release{Image: "quay.io/ocp:4.17"},
 			Networking: hyperfleetv1alpha1.NetworkingSpec{
 				ClusterNetwork: []hyperfleetv1alpha1.NetworkEntry{{CIDR: "10.128.0.0/14"}},
 				ServiceNetwork: []hyperfleetv1alpha1.NetworkEntry{{CIDR: "172.30.0.0/16"}},
 				MachineNetwork: []hyperfleetv1alpha1.NetworkEntry{{CIDR: "10.0.0.0/16"}},
 			},
-			Platform: hyperfleetv1alpha1.PlatformSpec{
-				AWS: hyperfleetv1alpha1.AWSPlatformSpec{
-					Roles: hypershiftv1beta1.AWSRolesRef{
-						ControlPlaneOperatorARN: "arn:cpo",
-						IngressARN:              "arn:ingress",
-						ImageRegistryARN:        "arn:registry",
-						KubeCloudControllerARN:  "arn:kccm",
-						NodePoolManagementARN:   "arn:npm",
-						NetworkARN:              "arn:network",
-						StorageARN:              "arn:storage",
-					},
+			WIF: hyperfleetv1alpha1.WIFSpec{
+				ProjectNumber: "123456789",
+				PoolID:        "my-wif-pool",
+				ProviderID:    "my-wif-provider",
+				ServiceAccounts: hyperfleetv1alpha1.WIFServiceAccountsSpec{
+					ControlPlaneEmail:    "cp@my-gcp-project.iam.gserviceaccount.com",
+					NodePoolEmail:        "np@my-gcp-project.iam.gserviceaccount.com",
+					CloudControllerEmail: "cc@my-gcp-project.iam.gserviceaccount.com",
+					StorageEmail:         "storage@my-gcp-project.iam.gserviceaccount.com",
+					ImageRegistryEmail:   "registry@my-gcp-project.iam.gserviceaccount.com",
+					NetworkEmail:         "network@my-gcp-project.iam.gserviceaccount.com",
 				},
 			},
 		},
@@ -45,8 +44,9 @@ func testCluster() *hyperfleetv1alpha1.Cluster {
 
 func testRegionalConfig() RegionalConfig {
 	return RegionalConfig{
-		BaseDomain: "example.com",
-		AWSRegion:  "us-east-1",
+		BaseDomain:   "example.com",
+		GCPRegion:    "us-central1",
+		GCPProjectID: "operator-service-project",
 	}
 }
 
@@ -55,8 +55,8 @@ func TestClusterResourcesCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClusterResources: %v", err)
 	}
-	if got := len(resources); got != 7 {
-		t.Errorf("expected 7 resources, got %d", got)
+	if got := len(resources); got != 6 {
+		t.Errorf("expected 6 resources, got %d", got)
 	}
 }
 
@@ -72,7 +72,6 @@ func TestClusterResourcesTypes(t *testing.T) {
 	}{
 		{"namespaces", "clusters-abc12345"},
 		{"configmaps", "cluster-config"},
-		{"configmaps", "aws-iam-auth-config"},
 		{"externalsecrets", "pull-secret"},
 		{"certificates", "api-serving-cert"},
 		{"hostedclusters", "my-cluster"},
@@ -130,34 +129,46 @@ func TestHostedClusterDNS(t *testing.T) {
 		t.Errorf("kubeAPIServerDNSName = %q, want %q", got, "api.my-cluster.abc1.0.example.com")
 	}
 
-	if got := hc.Spec.IssuerURL; got != "https://oidc.example.com/abc12345" {
-		t.Errorf("issuerURL = %q, want %q", got, "https://oidc.example.com/abc12345")
+	if got := hc.Spec.IssuerURL; got != "https://storage.googleapis.com/my-bucket/abc12345" {
+		t.Errorf("issuerURL = %q, want %q", got, "https://storage.googleapis.com/my-bucket/abc12345")
 	}
 }
 
-func TestCreatorARNInAuthConfig(t *testing.T) {
+func TestHostedClusterGCPPlatform(t *testing.T) {
 	resources, err := ClusterResources(testCluster(), testRegionalConfig())
 	if err != nil {
 		t.Fatalf("ClusterResources: %v", err)
 	}
 
-	var cm *corev1.ConfigMap
+	var hc *hypershiftv1beta1.HostedCluster
 	for _, m := range resources {
-		if m.Name == "aws-iam-auth-config" {
-			cm = m.Object.(*corev1.ConfigMap)
+		if m.Resource == "hostedclusters" {
+			hc = m.Object.(*hypershiftv1beta1.HostedCluster)
 			break
 		}
 	}
+	if hc == nil {
+		t.Fatal("no hostedcluster resource found")
+	}
 
-	cfg := cm.Data["config.yaml"]
-	if cfg == "" {
-		t.Fatal("config.yaml is empty")
+	if got := hc.Spec.Platform.Type; got != hypershiftv1beta1.GCPPlatform {
+		t.Errorf("platform.type = %q, want %q", got, hypershiftv1beta1.GCPPlatform)
 	}
-	if !contains(cfg, "arn:aws:iam::123456789012:user/admin") {
-		t.Error("config.yaml should contain the creator ARN")
+	gcp := hc.Spec.Platform.GCP
+	if gcp == nil {
+		t.Fatal("platform.gcp is nil")
 	}
-	if !contains(cfg, "cluster-creator") {
-		t.Error("config.yaml should contain the cluster-creator username")
+	if got := gcp.Project; got != "my-gcp-project" {
+		t.Errorf("gcp.project = %q, want %q", got, "my-gcp-project")
+	}
+	if got := gcp.Region; got != "us-central1" {
+		t.Errorf("gcp.region = %q, want %q", got, "us-central1")
+	}
+	if got := string(gcp.NetworkConfig.Network.Name); got != "projects/my-gcp-project/global/networks/my-vpc" {
+		t.Errorf("gcp.networkConfig.network.name = %q, want %q", got, "projects/my-gcp-project/global/networks/my-vpc")
+	}
+	if got := string(gcp.WorkloadIdentity.ServiceAccountsEmails.ControlPlane); got != "cp@my-gcp-project.iam.gserviceaccount.com" {
+		t.Errorf("gcp.workloadIdentity.serviceAccountsEmails.controlPlane = %q, want %q", got, "cp@my-gcp-project.iam.gserviceaccount.com")
 	}
 }
 

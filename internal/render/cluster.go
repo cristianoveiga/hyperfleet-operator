@@ -2,7 +2,6 @@ package render
 
 import (
 	"fmt"
-	"strings"
 
 	configv1 "github.com/openshift/api/config/v1"
 	hypershiftv1beta1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
@@ -15,7 +14,7 @@ import (
 	hyperfleetv1alpha1 "github.com/typeid/hyperfleet-operator/api/v1alpha1"
 )
 
-// ClusterResources generates the 7 Kubernetes resources for a cluster on the MC.
+// ClusterResources generates the 6 Kubernetes resources for a GCP cluster on the MC.
 func ClusterResources(cluster *hyperfleetv1alpha1.Cluster, rcfg RegionalConfig) ([]Resource, error) {
 	clusterID := cluster.Name
 	clusterName := cluster.Spec.Name
@@ -32,7 +31,6 @@ func ClusterResources(cluster *hyperfleetv1alpha1.Cluster, rcfg RegionalConfig) 
 	return []Resource{
 		namespace(clusterID, ns),
 		clusterConfig(clusterID, clusterName, ns),
-		awsIAMAuthConfig(clusterID, clusterName, ns, cluster.Spec.CreatorARN),
 		pullSecret(clusterID, ns),
 		apiServingCert(clusterID, clusterName, h4, zoneDomain, ns),
 		hc,
@@ -79,41 +77,6 @@ func clusterConfig(clusterID, clusterName, ns string) Resource {
 	}
 }
 
-func awsIAMAuthConfig(clusterID, clusterName, ns, creatorARN string) Resource {
-	mapUsers := "      mapUsers: []\n"
-	if creatorARN != "" {
-		mapUsers = fmt.Sprintf(`      mapUsers:
-        - userARN: %s
-          username: cluster-creator
-          groups:
-            - system:masters
-`, creatorARN)
-	}
-
-	configYAML := fmt.Sprintf("clusterID: %s\nserver:\n%s", clusterID, mapUsers)
-
-	return Resource{
-		Group: "", Version: "v1", Resource: "configmaps",
-		Name: "aws-iam-auth-config", Namespace: ns,
-		Object: &corev1.ConfigMap{
-			TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "aws-iam-auth-config",
-				Namespace: ns,
-				Labels: map[string]string{
-					"hyperfleet.io/cluster-id": clusterID,
-				},
-				Annotations: map[string]string{
-					"hypershift.openshift.io/cluster": fmt.Sprintf("%s/%s", ns, clusterName),
-				},
-			},
-			Data: map[string]string{
-				"config.yaml": configYAML,
-			},
-		},
-	}
-}
-
 func pullSecret(clusterID, ns string) Resource {
 	return Resource{
 		Group: "external-secrets.io", Version: "v1", Resource: "externalsecrets",
@@ -131,7 +94,7 @@ func pullSecret(clusterID, ns string) Resource {
 			Spec: ExternalSecretSpec{
 				RefreshInterval: "1h",
 				SecretStoreRef: SecretStoreRef{
-					Name: "aws-parameter-store",
+					Name: "gcp-secret-manager",
 					Kind: "ClusterSecretStore",
 				},
 				Target: ExternalSecretTarget{
@@ -144,7 +107,7 @@ func pullSecret(clusterID, ns string) Resource {
 				Data: []ExternalSecretDataEntry{
 					{
 						SecretKey: ".dockerconfigjson",
-						RemoteRef: ExternalRemoteRef{Key: "/infra/pull-secret"},
+						RemoteRef: ExternalRemoteRef{Key: "infra-pull-secret"},
 					},
 				},
 			},
@@ -168,8 +131,9 @@ func apiServingCert(clusterID, clusterName, h4, baseDomain, ns string) Resource 
 			Spec: CertificateSpec{
 				SecretName: "api-serving-cert",
 				IssuerRef: CertificateIssuerRef{
-					Name: "letsencrypt-dns01",
-					Kind: "ClusterIssuer",
+					Name:  "letsencrypt-dns01",
+					Kind:  "ClusterIssuer",
+					Group: "cert-manager.io",
 				},
 				DNSNames: []string{
 					fmt.Sprintf("*.%s.%s.%s", clusterName, h4, baseDomain),
@@ -179,13 +143,11 @@ func apiServingCert(clusterID, clusterName, h4, baseDomain, ns string) Resource 
 	}
 }
 
-func hostedCluster(cluster *hyperfleetv1alpha1.Cluster, h4, zoneDomain string, rcfg RegionalConfig) (Resource, error) {
+func hostedCluster(cluster *hyperfleetv1alpha1.Cluster, h4, zoneDomain string, _ RegionalConfig) (Resource, error) {
 	clusterID := cluster.Name
 	clusterName := cluster.Spec.Name
 	ns := clusterNamespace(clusterID)
 	baseDomain := zoneDomain
-	zone := rcfg.AWSRegion + "a"
-	roles := cluster.Spec.Platform.AWS.Roles
 
 	clusterNetwork := make([]hypershiftv1beta1.ClusterNetworkEntry, 0, len(cluster.Spec.Networking.ClusterNetwork))
 	for _, n := range cluster.Spec.Networking.ClusterNetwork {
@@ -230,8 +192,6 @@ func hostedCluster(cluster *hyperfleetv1alpha1.Cluster, h4, zoneDomain string, r
 				},
 				Annotations: map[string]string{
 					hypershiftv1beta1.PodSecurityAdmissionLabelOverrideAnnotation: "privileged",
-					hypershiftv1beta1.ControlPlaneOperatorImageAnnotation:         "quay.io/cbusse_openshift/control-plane-operator:4.23-iam-auth",
-					"hypershift.openshift.io/aws-iam-authenticator":               "true",
 				},
 			},
 			Spec: hypershiftv1beta1.HostedClusterSpec{
@@ -246,12 +206,12 @@ func hostedCluster(cluster *hyperfleetv1alpha1.Cluster, h4, zoneDomain string, r
 							Type: hypershiftv1beta1.PersistentVolumeEtcdStorage,
 							PersistentVolume: &hypershiftv1beta1.PersistentVolumeEtcdStorageSpec{
 								Size:             ptr.To(resource.MustParse("32Gi")),
-								StorageClassName: ptr.To("gp3"),
+								StorageClassName: ptr.To("standard-rwo"),
 							},
 						},
 					},
 				},
-				FIPS:       true,
+				FIPS:       false,
 				Release:    cluster.Spec.Release,
 				PullSecret: corev1.LocalObjectReference{Name: "pull-secret"},
 				SSHKey:     corev1.LocalObjectReference{Name: "ssh-key"},
@@ -262,24 +222,35 @@ func hostedCluster(cluster *hyperfleetv1alpha1.Cluster, h4, zoneDomain string, r
 					NetworkType:    hypershiftv1beta1.OVNKubernetes,
 				},
 				Platform: hypershiftv1beta1.PlatformSpec{
-					Type: hypershiftv1beta1.AWSPlatform,
-					AWS: &hypershiftv1beta1.AWSPlatformSpec{
-						Region: cluster.Spec.Region,
-						CloudProviderConfig: &hypershiftv1beta1.AWSCloudProviderConfig{
-							VPC:  cluster.Spec.VpcID,
-							Zone: zone,
-							Subnet: &hypershiftv1beta1.AWSResourceReference{
-								ID: ptr.To(strings.Join(cluster.Spec.PrivateSubnetIDs, ",")),
+					Type: hypershiftv1beta1.GCPPlatform,
+					GCP: &hypershiftv1beta1.GCPPlatformSpec{
+						Project: cluster.Spec.GCPProjectID,
+						Region:  cluster.Spec.Region,
+						NetworkConfig: hypershiftv1beta1.GCPNetworkConfig{
+							Network: hypershiftv1beta1.GCPResourceReference{
+								Name: hypershiftv1beta1.GCPResourceName(cluster.Spec.Network),
+							},
+							PrivateServiceConnectSubnet: hypershiftv1beta1.GCPResourceReference{
+								Name: hypershiftv1beta1.GCPResourceName(cluster.Spec.PSCSubnet),
 							},
 						},
-						EndpointAccess: hypershiftv1beta1.PublicAndPrivate,
-						RolesRef:       roles,
-						ResourceTags: []hypershiftv1beta1.AWSResourceTag{
-							{Key: fmt.Sprintf("kubernetes.io/cluster/%s", clusterID), Value: "owned"},
-							{Key: "red-hat-managed", Value: "true"},
+						EndpointAccess: hypershiftv1beta1.GCPEndpointAccessType(cluster.Spec.EndpointAccess),
+						WorkloadIdentity: hypershiftv1beta1.GCPWorkloadIdentityConfig{
+							ProjectNumber: cluster.Spec.WIF.ProjectNumber,
+							PoolID:        cluster.Spec.WIF.PoolID,
+							ProviderID:    cluster.Spec.WIF.ProviderID,
+							ServiceAccountsEmails: hypershiftv1beta1.GCPServiceAccountsEmails{
+								ControlPlane:    hypershiftv1beta1.GCPServiceAccountEmail(cluster.Spec.WIF.ServiceAccounts.ControlPlaneEmail),
+								NodePool:        hypershiftv1beta1.GCPServiceAccountEmail(cluster.Spec.WIF.ServiceAccounts.NodePoolEmail),
+								CloudController: hypershiftv1beta1.GCPServiceAccountEmail(cluster.Spec.WIF.ServiceAccounts.CloudControllerEmail),
+								Storage:         hypershiftv1beta1.GCPServiceAccountEmail(cluster.Spec.WIF.ServiceAccounts.StorageEmail),
+								ImageRegistry:   hypershiftv1beta1.GCPServiceAccountEmail(cluster.Spec.WIF.ServiceAccounts.ImageRegistryEmail),
+								Network:         hypershiftv1beta1.GCPServiceAccountEmail(cluster.Spec.WIF.ServiceAccounts.NetworkEmail),
+							},
 						},
 					},
 				},
+				IssuerURL:            cluster.Spec.IssuerURL,
 				KubeAPIServerDNSName: apiHost,
 				Configuration: &hypershiftv1beta1.ClusterConfiguration{
 					APIServer: &configv1.APIServerSpec{
@@ -294,7 +265,6 @@ func hostedCluster(cluster *hyperfleetv1alpha1.Cluster, h4, zoneDomain string, r
 						},
 					},
 				},
-				IssuerURL: cluster.Spec.OIDCIssuerURL,
 				Services: []hypershiftv1beta1.ServicePublishingStrategyMapping{
 					{
 						Service: hypershiftv1beta1.APIServer,

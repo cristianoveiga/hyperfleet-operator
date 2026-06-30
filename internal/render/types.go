@@ -8,8 +8,9 @@ import (
 
 // RegionalConfig holds per-region values injected by the operator at startup.
 type RegionalConfig struct {
-	BaseDomain string
-	AWSRegion  string
+	BaseDomain   string
+	GCPRegion    string
+	GCPProjectID string // operator's service project ID (not the cluster's)
 }
 
 // Resource is a generated Kubernetes resource with its GVR for desire creation.
@@ -51,8 +52,9 @@ type CertificateSpec struct {
 }
 
 type CertificateIssuerRef struct {
-	Name string `json:"name"`
-	Kind string `json:"kind"`
+	Name  string `json:"name"`
+	Kind  string `json:"kind"`
+	Group string `json:"group,omitempty"`
 }
 
 // ExternalSecret is a minimal external-secrets.io/v1.ExternalSecret for serialization.
