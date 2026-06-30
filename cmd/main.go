@@ -25,9 +25,6 @@ import (
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
-	"github.com/aws/aws-sdk-go-v2/service/dynamodbstreams"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -42,9 +39,9 @@ import (
 	crdbases "github.com/typeid/hyperfleet-operator/config/crd/bases"
 	"github.com/typeid/hyperfleet-operator/internal/controller"
 	"github.com/typeid/hyperfleet-operator/internal/crdinstall"
-	"github.com/typeid/hyperfleet-operator/internal/dynamo"
-	"github.com/typeid/hyperfleet-operator/internal/dynamo/statusstream"
-	"github.com/typeid/hyperfleet-operator/internal/eksauth"
+	gcpfirestore "github.com/typeid/hyperfleet-operator/internal/firestore"
+	firestorestream "github.com/typeid/hyperfleet-operator/internal/firestore/statusstream"
+	"github.com/typeid/hyperfleet-operator/internal/gkeauth"
 	"github.com/typeid/hyperfleet-operator/internal/mcconfig"
 	"github.com/typeid/hyperfleet-operator/internal/render"
 )
@@ -63,19 +60,20 @@ func main() {
 	var metricsAddr string
 	var probeAddr string
 	var enableLeaderElection bool
-	var awsRegion string
+	var gcpProjectID string
+	var gcpRegion string
 	var fleetDBClusterName string
 	var baseDomain string
 	var maxConcurrentReconciles int
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metrics endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
-	flag.BoolVar(&enableLeaderElection, "leader-elect", true,
-		"Enable leader election for controller manager.")
-	flag.StringVar(&awsRegion, "aws-region", "", "AWS region for DynamoDB and EKS (required).")
-	flag.StringVar(&fleetDBClusterName, "fleet-db-cluster-name", "", "EKS cluster name for fleet-db (required).")
+	flag.BoolVar(&enableLeaderElection, "leader-elect", true, "Enable leader election for controller manager.")
+	flag.StringVar(&gcpProjectID, "gcp-project-id", "", "GCP project ID hosting the fleet-db cluster (required).")
+	flag.StringVar(&gcpRegion, "gcp-region", "", "GCP region for fleet-db, e.g. us-central1 (required).")
+	flag.StringVar(&fleetDBClusterName, "fleet-db-cluster-name", "", "GKE cluster name for fleet-db (required).")
 	flag.StringVar(&baseDomain, "base-domain", "", "DNS base domain for hosted clusters (required).")
-	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 10, "Maximum number of concurrent reconciles per controller.")
+	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 10, "Maximum concurrent reconciles per controller.")
 
 	opts := zap.Options{Development: true}
 	opts.BindFlags(flag.CommandLine)
@@ -83,8 +81,12 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
-	if awsRegion == "" {
-		setupLog.Error(nil, "--aws-region is required")
+	if gcpProjectID == "" {
+		setupLog.Error(nil, "--gcp-project-id is required")
+		os.Exit(1)
+	}
+	if gcpRegion == "" {
+		setupLog.Error(nil, "--gcp-region is required")
 		os.Exit(1)
 	}
 	if fleetDBClusterName == "" {
@@ -98,21 +100,14 @@ func main() {
 
 	ctx := context.Background()
 
-	// Load AWS config — credentials come from Pod Identity / IRSA automatically.
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, awsconfig.WithRegion(awsRegion))
-	if err != nil {
-		setupLog.Error(err, "Failed to load AWS config")
-		os.Exit(1)
-	}
-
-	// Build REST config for fleet-db using IAM authentication.
-	fleetDBConfig, err := eksauth.NewRESTConfig(ctx, awsCfg, fleetDBClusterName)
+	// Build REST config for fleet-db using GKE IAM authentication.
+	fleetDBConfig, err := gkeauth.NewRESTConfig(ctx, gcpProjectID, gcpRegion, fleetDBClusterName)
 	if err != nil {
 		setupLog.Error(err, "Failed to build fleet-db REST config")
 		os.Exit(1)
 	}
 
-	// Ensure namespaces and CRDs exist on fleet-db before starting informers.
+	// Ensure CRDs exist on fleet-db before starting informers.
 	if err := crdinstall.Install(ctx, fleetDBConfig, "hyperfleet-system", crdbases.YAMLs); err != nil {
 		setupLog.Error(err, "Failed to install CRDs on fleet-db")
 		os.Exit(1)
@@ -122,9 +117,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	dynamoDBClient := dynamodb.NewFromConfig(awsCfg)
-	dynamoClient := dynamo.NewClient(dynamoDBClient)
-	streamsClient := dynamodbstreams.NewFromConfig(awsCfg)
+	localClient, err := client.NewWithWatch(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
+	if err != nil {
+		setupLog.Error(err, "Failed to create local cluster client")
+		os.Exit(1)
+	}
+	mcLoader := mcconfig.NewLoader(localClient)
+
+	firestoreClient := gcpfirestore.NewClient(mcLoader)
+	defer firestoreClient.Close()
 
 	mgr, err := ctrl.NewManager(fleetDBConfig, ctrl.Options{
 		Scheme: scheme,
@@ -140,18 +141,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	// The mcconfig loader reads from the local RC cluster (in-cluster config),
-	// not fleet-db, because the management-clusters ConfigMap lives on the RC.
-	localClient, err := client.NewWithWatch(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
-	if err != nil {
-		setupLog.Error(err, "Failed to create local cluster client")
-		os.Exit(1)
-	}
-	mcLoader := mcconfig.NewLoader(localClient)
-
 	rcfg := render.RegionalConfig{
-		BaseDomain: baseDomain,
-		AWSRegion:  awsRegion,
+		BaseDomain:   baseDomain,
+		GCPRegion:    gcpRegion,
+		GCPProjectID: gcpProjectID,
 	}
 
 	eventRouter := controller.NewEventRouter()
@@ -162,7 +155,7 @@ func main() {
 	if err := (&controller.ClusterReconciler{
 		Client:                  mgr.GetClient(),
 		Scheme:                  mgr.GetScheme(),
-		Dynamo:                  dynamoClient,
+		Dynamo:                  firestoreClient,
 		RegionalConfig:          rcfg,
 		StatusEvents:            clusterStatusEvents,
 		EventRouter:             eventRouter,
@@ -174,7 +167,7 @@ func main() {
 	if err := (&controller.NodePoolReconciler{
 		Client:                  mgr.GetClient(),
 		Scheme:                  mgr.GetScheme(),
-		Dynamo:                  dynamoClient,
+		Dynamo:                  firestoreClient,
 		StatusEvents:            nodePoolStatusEvents,
 		EventRouter:             eventRouter,
 		MaxConcurrentReconciles: maxConcurrentReconciles,
@@ -194,7 +187,7 @@ func main() {
 	if err := (&controller.ManifestReconciler{
 		Client:                  mgr.GetClient(),
 		Scheme:                  mgr.GetScheme(),
-		Dynamo:                  dynamoClient,
+		Dynamo:                  firestoreClient,
 		StatusEvents:            manifestStatusEvents,
 		EventRouter:             eventRouter,
 		MaxConcurrentReconciles: maxConcurrentReconciles,
@@ -216,13 +209,12 @@ func main() {
 	defer watchCancel()
 	go mcLoader.Watch(watchCtx, 5*time.Second, slog.Default())
 
-	streamMgr := statusstream.NewManager(
-		dynamoDBClient,
-		streamsClient,
+	streamMgr := firestorestream.NewManager(
+		firestoreClient,
 		mcLoader,
-		[]string{dynamo.TableSuffixStatusApplyDesires, dynamo.TableSuffixStatusReadDesires},
+		[]string{"applydesires", "readdesires"},
 		func(documentID string) { eventRouter.Dispatch(documentID) },
-		slog.Default().With("component", "statusstream"),
+		slog.Default().With("component", "firestorestream"),
 	)
 	go streamMgr.Run(watchCtx, 5*time.Second)
 
