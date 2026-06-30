@@ -33,60 +33,95 @@ const (
 	ClusterPhaseDeleting            ClusterPhase = "Deleting"
 )
 
-// ClusterSpec defines the desired state of a ROSA HCP cluster.
-// +kubebuilder:validation:XValidation:rule="self.accountId == oldSelf.accountId",message="spec.accountId is immutable"
+// ClusterSpec defines the desired state of a GCP HCP cluster.
+// +kubebuilder:validation:XValidation:rule="self.gcpProjectId == oldSelf.gcpProjectId",message="spec.gcpProjectId is immutable"
 // +kubebuilder:validation:XValidation:rule="self.region == oldSelf.region",message="spec.region is immutable"
-// +kubebuilder:validation:XValidation:rule="self.vpcId == oldSelf.vpcId",message="spec.vpcId is immutable"
-// +kubebuilder:validation:XValidation:rule="self.oidcIssuerURL == oldSelf.oidcIssuerURL",message="spec.oidcIssuerURL is immutable"
+// +kubebuilder:validation:XValidation:rule="self.network == oldSelf.network",message="spec.network is immutable"
 type ClusterSpec struct {
 	// Name is the human-readable display name for the cluster (3-53 characters).
 	// +kubebuilder:validation:MinLength=3
 	// +kubebuilder:validation:MaxLength=53
 	Name string `json:"name"`
 
-	// AccountID is the AWS account ID that owns this cluster.
-	// +kubebuilder:validation:Pattern=`^\d{12}$`
-	AccountID string `json:"accountId"`
+	// GCPProjectID is the GCP project ID that owns this cluster's worker nodes.
+	// +kubebuilder:validation:MinLength=6
+	// +kubebuilder:validation:MaxLength=30
+	GCPProjectID string `json:"gcpProjectId"`
 
-	// Region is the AWS region (e.g. us-east-1).
+	// Region is the GCP region (e.g. us-central1).
 	// +kubebuilder:validation:MinLength=1
 	Region string `json:"region"`
 
-	// VpcID is the AWS VPC ID for the cluster's worker nodes.
-	// +kubebuilder:validation:Pattern=`^vpc-[a-z0-9]+$`
-	VpcID string `json:"vpcId"`
-
-	// PrivateSubnetIDs is the list of private subnet IDs for worker nodes.
-	// +kubebuilder:validation:MinItems=1
-	PrivateSubnetIDs []string `json:"privateSubnetIds"`
-
-	// WorkerInstanceProfileName is the IAM instance profile for worker nodes.
+	// Network is the GCP VPC network name for the cluster.
 	// +kubebuilder:validation:MinLength=1
-	WorkerInstanceProfileName string `json:"workerInstanceProfileName"`
+	Network string `json:"network"`
 
-	// WorkerSecurityGroupID is the security group ID for worker nodes.
-	// +kubebuilder:validation:Pattern=`^sg-[a-z0-9]+$`
-	WorkerSecurityGroupID string `json:"workerSecurityGroupId"`
+	// PSCSubnet is the Private Service Connect subnet name for the cluster.
+	// +kubebuilder:validation:MinLength=1
+	PSCSubnet string `json:"pscSubnet"`
 
-	// Release specifies the OpenShift release to use for the control plane.
+	// EndpointAccess controls API server endpoint visibility.
+	// +kubebuilder:validation:Enum=PublicAndPrivate;Private
+	// +kubebuilder:default=PublicAndPrivate
+	EndpointAccess string `json:"endpointAccess,omitempty"`
+
+	// IssuerURL is the OIDC issuer URL for this cluster's service account token verification.
+	// +kubebuilder:validation:Pattern=`^https://`
+	IssuerURL string `json:"issuerURL"`
+
+	// Release specifies the OpenShift release image to use for the control plane.
 	Release hypershiftv1beta1.Release `json:"release"`
 
 	// Networking configures cluster networking CIDRs.
 	Networking NetworkingSpec `json:"networking"`
 
-	// Platform contains cloud-provider-specific configuration.
-	Platform PlatformSpec `json:"platform"`
+	// WIF contains GCP Workload Identity Federation configuration.
+	WIF WIFSpec `json:"wif"`
+}
 
-	// OIDCIssuerURL is the OIDC issuer URL for this cluster's service account
-	// token verification (e.g. a CloudFront or S3 endpoint).
-	// +kubebuilder:validation:Pattern=`^https://`
-	OIDCIssuerURL string `json:"oidcIssuerURL"`
+// WIFSpec holds all Workload Identity Federation parameters for a cluster.
+type WIFSpec struct {
+	// ProjectNumber is the GCP project number (numeric) hosting the WIF pool.
+	// +kubebuilder:validation:MinLength=1
+	ProjectNumber string `json:"projectNumber"`
 
-	// CreatorARN is the IAM ARN of the user who created this cluster.
-	// Used to bootstrap the initial cluster-admin RBAC mapping.
-	// +optional
-	// +kubebuilder:validation:Pattern=`^arn:aws:`
-	CreatorARN string `json:"creatorARN,omitempty"`
+	// PoolID is the Workload Identity Pool ID.
+	// +kubebuilder:validation:MinLength=1
+	PoolID string `json:"poolID"`
+
+	// ProviderID is the Workload Identity Provider ID within the pool.
+	// +kubebuilder:validation:MinLength=1
+	ProviderID string `json:"providerID"`
+
+	// ServiceAccounts holds the GCP service account emails for each HCP component.
+	ServiceAccounts WIFServiceAccountsSpec `json:"serviceAccounts"`
+}
+
+// WIFServiceAccountsSpec holds per-component GCP service account emails.
+type WIFServiceAccountsSpec struct {
+	// ControlPlaneEmail is the SA email for the HCP control plane operator.
+	// +kubebuilder:validation:MinLength=1
+	ControlPlaneEmail string `json:"controlPlaneEmail"`
+
+	// NodePoolEmail is the SA email for node pool management.
+	// +kubebuilder:validation:MinLength=1
+	NodePoolEmail string `json:"nodePoolEmail"`
+
+	// CloudControllerEmail is the SA email for the GCP cloud controller manager.
+	// +kubebuilder:validation:MinLength=1
+	CloudControllerEmail string `json:"cloudControllerEmail"`
+
+	// StorageEmail is the SA email for the GCP PD CSI driver.
+	// +kubebuilder:validation:MinLength=1
+	StorageEmail string `json:"storageEmail"`
+
+	// ImageRegistryEmail is the SA email for the image registry operator.
+	// +kubebuilder:validation:MinLength=1
+	ImageRegistryEmail string `json:"imageRegistryEmail"`
+
+	// NetworkEmail is the SA email for the GCP network operator.
+	// +kubebuilder:validation:MinLength=1
+	NetworkEmail string `json:"networkEmail"`
 }
 
 // NetworkingSpec configures cluster network CIDRs.
@@ -110,18 +145,6 @@ type NetworkEntry struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=43
 	CIDR string `json:"cidr"`
-}
-
-// PlatformSpec contains cloud-provider-specific configuration.
-type PlatformSpec struct {
-	// AWS contains AWS-specific platform configuration.
-	AWS AWSPlatformSpec `json:"aws"`
-}
-
-// AWSPlatformSpec configures AWS-specific cluster settings.
-type AWSPlatformSpec struct {
-	// Roles contains the IAM role ARNs for HyperShift components.
-	Roles hypershiftv1beta1.AWSRolesRef `json:"roles"`
 }
 
 // ClusterStatus defines the observed state of a Cluster.
@@ -173,8 +196,8 @@ type PlacementReference struct {
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=".metadata.creationTimestamp"
 
 // Cluster is the Schema for the clusters API.
-// It represents a ROSA HCP cluster whose lifecycle is managed by the hyperfleet-operator.
-// The cluster ID is metadata.name; the owning account is metadata.namespace (AWS account ID).
+// It represents a GCP HCP cluster whose lifecycle is managed by the hyperfleet-operator.
+// The cluster ID is metadata.name; the owning GCP project is metadata.namespace.
 type Cluster struct {
 	metav1.TypeMeta `json:",inline"`
 
